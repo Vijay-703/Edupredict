@@ -1,0 +1,4 @@
+{"rewrites":[
+ {"source":"/api/:path*","destination":"https://edupredict-bdyi.onrender.com/:path*"},
+ {"source":"/(.*)","destination":"/index.html"}
+]}
