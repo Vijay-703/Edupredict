@@ -35,5 +35,5 @@ def main():
     print("Charts saved to", FIGURES)
 
 
-if __name__ == "__main__":{"name":"Vijay","email":"vijay@example.com","password":"TestPass123"}
+if __name__ == "__main__":
     main()
