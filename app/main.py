@@ -12,7 +12,7 @@ from app.auth import (admin_only, create_token, current_user, hash_password,
 from app.database import Base, engine, get_db
 from app.models import Prediction, Student, User
 from app.schemas import StudentIn, StudentOut, UserIn
-from ml.data_processing import ROOT
+from ml.data_processing import FILES, ROOT, load, summarise
 from ml.train import NUMERIC, TEXT
 
 
@@ -154,3 +154,34 @@ def model_metrics():
     if not path.exists():
         raise HTTPException(503, "Metrics not found. Run: python -m ml.train")
     return pd.read_csv(path).to_dict(orient="records")
+
+
+@app.get("/analytics", dependencies=LOGGED_IN)
+def analytics(subject: str = "maths"):
+    if subject not in FILES:
+        raise HTTPException(422, "Unknown subject")
+    df = load(subject)
+    grades = df.G3.value_counts().reindex(range(21), fill_value=0)
+    study = df.groupby("studytime").G3.mean().round(2)
+    return {**summarise(df),
+            "grades": [{"grade": int(g), "count": int(n)} for g, n in grades.items()],
+            "studytime": [{"studytime": int(s), "average": float(a)} for s, a in study.items()]}
+
+
+@app.get("/students/{student_id}/predictions", dependencies=LOGGED_IN)
+def student_history(student_id: int, db: Session = Depends(get_db)):
+    find_student(student_id, db)
+    query = select(Prediction).where(Prediction.student_id == student_id).order_by(Prediction.id.desc())
+    return [{c.name: getattr(p, c.name) for c in Prediction.__table__.columns} for p in db.scalars(query)]
+
+
+@app.get("/watchlist", dependencies=LOGGED_IN)
+def watchlist(db: Session = Depends(get_db)):
+    """Students whose latest prediction is At Risk, highest score first."""
+    latest = {}
+    query = select(Prediction, Student).join(Student, Student.id == Prediction.student_id)
+    for p, s in db.execute(query.order_by(Prediction.id)):
+        latest[s.id] = {"id": s.id, "student_reference": s.student_reference, "subject": s.subject,
+                        "predicted_class": p.predicted_class, "risk_score": round(p.risk_probability, 3)}
+    risky = [r for r in latest.values() if r["predicted_class"] == "At Risk"]
+    return sorted(risky, key=lambda r: -r["risk_score"])
