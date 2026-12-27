@@ -3,12 +3,15 @@ from contextlib import asynccontextmanager
 import joblib
 import pandas as pd
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.auth import (admin_only, create_token, current_user, hash_password,
+                      verify_password)
 from app.database import Base, engine, get_db
-from app.models import Prediction, Student
-from app.schemas import StudentIn, StudentOut
+from app.models import Prediction, Student, User
+from app.schemas import StudentIn, StudentOut, UserIn
 from ml.data_processing import ROOT
 from ml.train import NUMERIC, TEXT
 
@@ -20,6 +23,42 @@ async def lifespan(_):
 
 
 app = FastAPI(title="EduPredict API", lifespan=lifespan)
+LOGGED_IN = [Depends(current_user)]
+
+
+def public(user):
+    return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
+
+
+@app.post("/auth/register", status_code=201)
+def register(data: UserIn, db: Session = Depends(get_db)):
+    email = data.email.lower()
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(409, "Email already registered")
+    user = User(name=data.name, email=email, hashed_password=hash_password(data.password))
+    db.add(user)
+    db.commit()
+    return public(user)
+
+
+@app.post("/auth/login")
+def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == form.username.strip().lower()))
+    if not user or not verify_password(form.password, user.hashed_password):
+        raise HTTPException(401, "Wrong email or password")
+    return {"access_token": create_token(user), "token_type": "bearer"}
+
+
+@app.get("/auth/me")
+def me(user: User = Depends(current_user)):
+    return public(user)
+
+
+def find_student(student_id, db):
+    student = db.get(Student, student_id)
+    if not student:
+        raise HTTPException(404, "Student not found")
+    return student
 
 
 @app.get("/health")
@@ -27,7 +66,7 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/students", response_model=StudentOut, status_code=201)
+@app.post("/students", response_model=StudentOut, status_code=201, dependencies=LOGGED_IN)
 def add_student(data: StudentIn, db: Session = Depends(get_db)):
     student = Student(**data.model_dump())
     db.add(student)
@@ -36,9 +75,36 @@ def add_student(data: StudentIn, db: Session = Depends(get_db)):
     return student
 
 
-@app.get("/students", response_model=list[StudentOut])
-def list_students(skip: int = 0, limit: int = 50, db: Session = Depends(get_db)):
-    return db.scalars(select(Student).order_by(Student.id).offset(skip).limit(min(limit, 100))).all()
+@app.get("/students", response_model=list[StudentOut], dependencies=LOGGED_IN)
+def list_students(search: str = "", subject: str | None = None, skip: int = 0,
+                  limit: int = 50, db: Session = Depends(get_db)):
+    query = select(Student).order_by(Student.id)
+    if search:
+        query = query.where(Student.student_reference.contains(search, autoescape=True))
+    if subject:
+        query = query.where(Student.subject == subject)
+    return db.scalars(query.offset(max(skip, 0)).limit(max(1, min(limit, 100)))).all()
+
+
+@app.get("/students/{student_id}", response_model=StudentOut, dependencies=LOGGED_IN)
+def get_student(student_id: int, db: Session = Depends(get_db)):
+    return find_student(student_id, db)
+
+
+@app.put("/students/{student_id}", response_model=StudentOut, dependencies=LOGGED_IN)
+def edit_student(student_id: int, data: StudentIn, db: Session = Depends(get_db)):
+    student = find_student(student_id, db)
+    for key, value in data.model_dump().items():
+        setattr(student, key, value)
+    db.commit()
+    db.refresh(student)
+    return student
+
+
+@app.delete("/students/{student_id}", status_code=204, dependencies=[Depends(admin_only)])
+def delete_student(student_id: int, db: Session = Depends(get_db)):
+    db.delete(find_student(student_id, db))  # predictions are deleted by the database
+    db.commit()
 
 
 def support_actions(s):
@@ -55,11 +121,9 @@ def support_actions(s):
     return actions or ["Continue regular monitoring"]
 
 
-@app.post("/students/{student_id}/predict")
+@app.post("/students/{student_id}/predict", dependencies=LOGGED_IN)
 def predict(student_id: int, db: Session = Depends(get_db)):
-    student = db.get(Student, student_id)
-    if not student:
-        raise HTTPException(404, "Student not found")
+    student = find_student(student_id, db)
     scenario = "with_grades" if student.G2 is not None else "without_grades"
     name = f"{student.subject}_{scenario}"
     path = ROOT / "models" / f"{name}.joblib"
@@ -78,13 +142,13 @@ def predict(student_id: int, db: Session = Depends(get_db)):
             "note": "An estimate, not a guaranteed outcome."}
 
 
-@app.get("/predictions")
+@app.get("/predictions", dependencies=LOGGED_IN)
 def history(db: Session = Depends(get_db)):
     items = db.scalars(select(Prediction).order_by(Prediction.id.desc()).limit(100)).all()
     return [{c.name: getattr(p, c.name) for c in Prediction.__table__.columns} for p in items]
 
 
-@app.get("/model-metrics")
+@app.get("/model-metrics", dependencies=LOGGED_IN)
 def model_metrics():
     path = ROOT / "reports" / "model_metrics.csv"
     if not path.exists():

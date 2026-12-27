@@ -33,3 +33,10 @@ class StudentIn(BaseModel):
 class StudentOut(StudentIn):
     model_config = ConfigDict(from_attributes=True)
     id: int
+
+
+class UserIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)  # no "role" field
+    name: str = Field(min_length=1, max_length=80)
+    email: str = Field(max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    password: str = Field(min_length=8, max_length=128)

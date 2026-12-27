@@ -8,3 +8,5 @@ fastapi
 uvicorn
 sqlalchemy
 httpx
+pyjwt
+python-multipart
